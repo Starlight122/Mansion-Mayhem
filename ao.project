@@ -1,0 +1,10 @@
+{
+    csl: true
+    projects:
+    [
+        {
+            name: "Mansion Mayhem Session"
+            id: "6a0a4d0c8063e5a9ee33cb6a"
+        }
+    ]
+}

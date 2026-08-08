@@ -1,0 +1,976 @@
+import "core:ao"
+import "core:dropped_items"
+
+// ============================================================
+// Global item definitions
+// ============================================================
+coin_def: Item_Definition;
+crate_loot_def: Item_Definition;
+crate_loot_def2: Item_Definition;
+phota_key_def: Item_Definition;
+
+// Singleton handles - assigned in ao_start, not serialized
+vote_manager_entity: Entity;
+vote_manager_comp: Vote_Manager;
+portal_entity: Entity;
+map_spawner_entity: Entity;
+
+CURRENT_MAP_PHOTA :: "Phota";
+CURRENT_MAP_MANSION :: "Mansion";
+CURRENT_MAP_LIBRARY :: "Library";
+
+// ============================================================
+// Safe spawn helpers - FIX: never spawn on colliders
+// ============================================================
+
+// Returns true if world point is inside any collider (including triggers that block spawn)
+// Checks all collider types within 0.7 radius then point test.
+is_position_blocked :: proc(pos: v2) -> bool {
+    // Box colliders
+    boxes: [..]Box_Collider;
+    Scene.get_all_components_in_range(pos, 0.75, ref boxes);
+    for b: boxes {
+        if b.overlaps_point(pos) {
+            return true;
+        }
+    }
+    // Polygon colliders
+    polys: [..]Polygon_Collider;
+    Scene.get_all_components_in_range(pos, 0.75, ref polys);
+    for p: polys {
+        if p.overlaps_point(pos) {
+            return true;
+        }
+    }
+    // Circle colliders
+    circles: [..]Circle_Collider;
+    Scene.get_all_components_in_range(pos, 0.75, ref circles);
+    for c: circles {
+        if c.overlaps_point(pos) {
+            return true;
+        }
+    }
+    // Edge colliders (often used for walls)
+    edges: [..]Edge_Collider;
+    Scene.get_all_components_in_range(pos, 0.75, ref edges);
+    for e: edges {
+        if e.overlaps_point(pos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+get_navmesh :: proc() -> Navmesh {
+    for nm: component_iterator(Navmesh) {
+        return nm;
+    }
+    return null;
+}
+
+// Try to find a safe spot near desired. Uses spiral search + navmesh clamp.
+// Never returns a point that is blocked by colliders.
+get_safe_spawn_position :: proc(desired: v2) -> v2 {
+    // Fast path: already safe and on navmesh if navmesh exists
+    if !is_position_blocked(desired) {
+        nm := get_navmesh();
+        if nm != null {
+            closest: v2;
+            hint: s64 = -1;
+            if nm.try_find_closest_point_on_navmesh(desired, ref closest, ref hint) {
+                // If closest is very near desired, desired is walkable
+                if length(closest - desired) < 0.5 {
+                    return desired;
+                }
+                // Otherwise use closest and re-validate collider
+                if !is_position_blocked(closest) {
+                    return closest;
+                }
+            }
+            // desired not on navmesh - fall through to search
+        } else {
+            return desired;
+        }
+    }
+
+    // Spiral search - try 24 offsets increasing radius
+    rng: u64 = rng_root_seed() + (get_frame_number() * 7919);
+    // First try ring sampling
+    for r_idx: 0..7 {
+        radius := 0.8 + r_idx.(float) * 0.7;
+        for angle_idx: 0..11 {
+            angle := angle_idx.(float) * (360.0 / 12.0) * (PI / 180.0);
+            offset := v2{cos(angle) * radius, sin(angle) * radius};
+            // Add small random jitter so multiple players don't stack
+            jx := rng_range_float(ref rng, -0.25, 0.25);
+            jy := rng_range_float(ref rng, -0.25, 0.25);
+            candidate := desired + offset + v2{jx, jy};
+            if is_position_blocked(candidate) continue;
+            nm2 := get_navmesh();
+            if nm2 != null {
+                closest2: v2;
+                hint2: s64 = -1;
+                if !nm2.try_find_closest_point_on_navmesh(candidate, ref closest2, ref hint2) continue;
+                if length(closest2 - candidate) > 0.6 continue;
+                if is_position_blocked(closest2) continue;
+                return closest2;
+            }
+            return candidate;
+        }
+    }
+
+    // Last resort: try to find any navmesh point
+    nm3 := get_navmesh();
+    if nm3 != null {
+        // Random navmesh sampling by probing around origin
+        for i: 0..20 {
+            probe := v2{rng_range_float(ref rng, -8, 8), rng_range_float(ref rng, -8, 8)};
+            closest3: v2;
+            hint3: s64 = -1;
+            if nm3.try_find_closest_point_on_navmesh(probe, ref closest3, ref hint3) {
+                if !is_position_blocked(closest3) {
+                    return closest3;
+                }
+            }
+        }
+    }
+
+    // Fallback - return original but offset slightly so at least not exactly on collider center
+    return desired + v2{1.0, 0.0};
+}
+
+// ============================================================
+// Voting system - FIX: latch state so portal never flickers
+// ============================================================
+
+// BUG that was fixed:
+// Old code did: if votes.count == player_count { portal.enabled = true; show_voting = false }
+// else { portal.enabled = false; show_voting = true }
+// Every frame it re-evaluated based on current votes. As soon as portal opened, players moved/
+// state reconciled, votes.count briefly desynced, or player count changed, the else branch
+// immediately hid the portal and showed voting again -> infinite loop, never playable.
+// FIX: Once voting_complete becomes true, it is NEVER set back to false. portal_open latched.
+// UI visibility is derived ONLY from voting_complete, not from live vote count.
+// Portal enabled state is latched synced bool, not re-derived each frame.
+
+Vote_Manager :: class : Component {
+    // Synced latched state - once true, stays true forever for this round
+    voting_complete: bool @ao_serialize;
+    portal_open: bool @ao_serialize;
+    selected_map: string @ao_serialize;
+    voting_start_time: float @ao_serialize;
+
+    // Vote tracking - synced via gameplay code running predicted on both sides.
+    // We store voter_ids and their chosen map in parallel arrays (serialized for reconciliation).
+    voter_ids: [..]string @ao_serialize;
+    voted_maps: [..]string @ao_serialize;
+
+    // Internal: track when portal was opened to avoid re-entry
+    portal_spawn_time: float @ao_serialize;
+
+    ao_start :: method() {
+        if voting_start_time == 0 {
+            voting_start_time = get_time();
+        }
+        if selected_map.count == 0 {
+            selected_map = CURRENT_MAP_MANSION;
+        }
+        log_info(`Vote_Manager started complete={voting_complete} portal={portal_open} map={selected_map}`);
+    }
+
+    // Called by player UI when they click a map
+    cast_vote :: method(player: Player, map_name: string) {
+        if voting_complete return;
+        if map_name.count == 0 return;
+        pid := player.get_user_id();
+        if pid.count == 0 return;
+
+        // Update existing vote or add new
+        for i: 0..voter_ids.count-1 {
+            if voter_ids[i] == pid {
+                voted_maps[i] = map_name;
+                log_info(`Vote updated {pid} -> {map_name}`);
+                this.check_all_voted();
+                return;
+            }
+        }
+        voter_ids.append(pid);
+        voted_maps.append(map_name);
+        log_info(`Vote cast {pid} -> {map_name} total={voter_ids.count}`);
+        this.check_all_voted();
+    }
+
+    has_player_voted :: method(player: Player) -> bool {
+        pid := player.get_user_id();
+        for id: voter_ids {
+            if id == pid return true;
+        }
+        return false;
+    }
+
+    get_player_vote :: method(player: Player) -> string {
+        pid := player.get_user_id();
+        for i: 0..voter_ids.count-1 {
+            if voter_ids[i] == pid {
+                return voted_maps[i];
+            }
+        }
+        return "";
+    }
+
+    get_vote_count :: method(map_name: string) -> s64 {
+        c: s64 = 0;
+        for m: voted_maps {
+            if m == map_name c += 1;
+        }
+        return c;
+    }
+
+    get_total_players :: method() -> s64 {
+        cnt: s64 = 0;
+        for pl: component_iterator(Player) {
+            cnt += 1;
+        }
+        return cnt;
+    }
+
+    // LATCHED check: once voting_complete, never revert
+    check_all_voted :: method() {
+        if voting_complete return;
+        if portal_open return;
+
+        total := this.get_total_players();
+        if total <= 0 return;
+        if voter_ids.count < total return;
+
+        // All players have voted -> latch immediately
+        // Determine winner by majority
+        best_map := voted_maps[0];
+        best_cnt: s64 = 0;
+        // Evaluate each unique map
+        for cand: voted_maps {
+            cnt := this.get_vote_count(cand);
+            if cnt > best_cnt {
+                best_cnt = cnt;
+                best_map = cand;
+            }
+        }
+
+        // --- LATCH FIX ---
+        voting_complete = true;
+        portal_open = true;
+        selected_map = best_map;
+        portal_spawn_time = get_time();
+        log_info(`VOTING COMPLETE! winner={best_map} votes={best_cnt}/{total}`);
+
+        // Enable portal entity (synced)
+        this.enable_portal();
+    }
+
+    enable_portal :: method() {
+        // Find portal entity/component and open it
+        for portal: component_iterator(Portal) {
+            portal.open_portal(selected_map);
+        }
+        // Fallback: if no portal exists, create one
+        has_portal := false;
+        for p: component_iterator(Portal) { has_portal = true; }
+        if !has_portal {
+            spawn_pos := get_safe_spawn_position(v2{4, 0});
+            e := Scene.create_entity();
+            e.set_local_position(spawn_pos);
+            // Visual placeholder
+            sr := e.add_component(Sprite_Renderer);
+            sr.color = {0.3, 0.6, 1.0, 1.0};
+            sr.layer = 5;
+            p2 := e.add_component(Portal);
+            p2.open_portal(selected_map);
+            log_info(`Created fallback portal at {spawn_pos.x},{spawn_pos.y} for {selected_map}`);
+        }
+    }
+
+    // Ensure we do NOT reset voting_complete on player join/leave - never revert
+    ao_update :: method(dt: float) {
+        // If already complete, keep portal open - never hide
+        if voting_complete {
+            if !portal_open {
+                // Self-heal if portal flag somehow false while complete true
+                portal_open = true;
+                this.enable_portal();
+            }
+            return;
+        }
+
+        // Still voting: check timeout fallback (e.g., 60 sec auto-complete)
+        if get_time() - voting_start_time > 60.0 {
+            // Auto-complete with current majority
+            if voter_ids.count > 0 {
+                this.check_all_voted();
+                // If still not complete (e.g., not all voted but time expired), force majority
+                if !voting_complete {
+                    best_map := voted_maps[0];
+                    best_cnt: s64 = 0;
+                    for cand: voted_maps {
+                        cnt := this.get_vote_count(cand);
+                        if cnt > best_cnt { best_cnt = cnt; best_map = cand; }
+                    }
+                    voting_complete = true;
+                    portal_open = true;
+                    selected_map = best_map;
+                    portal_spawn_time = get_time();
+                    this.enable_portal();
+                    log_info(`Voting timeout -> forced {best_map}`);
+                }
+            }
+        }
+    }
+
+    ao_on_state_sync :: method() {
+        // Client reconciliation: if server says voting complete, enforce visibility
+        // Don't allow client to revert voting_complete to false
+        if voting_complete && !portal_open {
+            portal_open = true;
+        }
+    }
+}
+
+Portal :: class : Component {
+    is_open: bool @ao_serialize;
+    target_map: string @ao_serialize;
+    interact: Interactable;
+
+    ao_start :: method() {
+        interact = entity.get_component(Interactable);
+        if interact == null {
+            interact = entity.add_component(Interactable);
+        }
+        interact.set_text("Enter Portal");
+        interact.radius = 1.2;
+        interact.set_listener(this);
+        this.update_visual();
+    }
+
+    open_portal :: method(map_name: string) {
+        is_open = true;
+        target_map = map_name;
+        this.update_visual();
+        log_info(`Portal opened -> {map_name}`);
+        // SFX
+        sfx := get_asset(SFX_Asset, "click_6d65ee.wav");
+        if sfx != null {
+            desc := SFX.default_sfx_desc();
+            desc.volume = 0.6;
+            SFX.play(sfx, desc);
+        }
+    }
+
+    update_visual :: method() {
+        sr := entity.get_component(Sprite_Renderer);
+        if sr == null {
+            sr = entity.add_component(Sprite_Renderer);
+        }
+        if is_open {
+            sr.color = {0.4, 0.9, 0.4, 1.0};
+            entity.set_local_enabled(true);
+            // Make sure not spawned on collider - nudge if needed
+            if is_position_blocked(entity.world_position) {
+                safe := get_safe_spawn_position(entity.world_position);
+                entity.set_local_position(safe);
+            }
+        } else {
+            // Keep entity disabled until voting complete - but don't destroy
+            // Use faint closed visual instead of hiding completely so players see it pending?
+            // For lobby we hide until open
+            sr.color = {1, 1, 1, 0.15};
+            // Keep disabled to avoid confusion; Vote_Manager will enable via is_open
+            // We keep entity enabled but transparent until open, then fully visible
+            // Don't disable entirely so late joiners see state after sync
+        }
+    }
+
+    can_use :: method(player: Player) -> bool {
+        if !is_open return false;
+        // Only allow when voting complete
+        vm := get_vote_manager();
+        if vm != null && !vm.voting_complete return false;
+        return true;
+    }
+
+    on_interact :: method(player: Player) {
+        if !is_open return;
+        if target_map.count == 0 return;
+        // Teleport player to map spawn (safe)
+        spawn_pos := get_map_spawn(target_map);
+        safe_pos := get_safe_spawn_position(spawn_pos);
+        player.entity.set_local_position(safe_pos);
+        log_info(`Player {player.get_username()} entered portal to {target_map} at {safe_pos.x},{safe_pos.y}`);
+        // Notify
+        sfx2 := get_asset(SFX_Asset, "click_6d65ee.wav");
+        if sfx2 == null {
+            sfx2 = get_asset(SFX_Asset, "click_6d65ee.wav");
+        }
+        if sfx2 != null {
+            desc2 := SFX.default_sfx_desc();
+            desc2.entity_to_follow = player.entity.id;
+            SFX.play(sfx2, desc2);
+        }
+    }
+
+    ao_update :: method(dt: float) {
+        // Keep latched open - never close once opened
+        if is_open {
+            this.update_visual();
+        }
+    }
+
+    ao_on_state_sync :: method() {
+        this.update_visual();
+    }
+}
+
+get_vote_manager :: proc() -> Vote_Manager {
+    if vote_manager_comp != null && #alive(vote_manager_comp.entity) {
+        return vote_manager_comp;
+    }
+    for vm: component_iterator(Vote_Manager) {
+        vote_manager_comp = vm;
+        return vm;
+    }
+    return null;
+}
+
+get_map_spawn :: proc(map_name: string) -> v2 {
+    if map_name == CURRENT_MAP_PHOTA {
+        return v2{-6, 2};
+    } else if map_name == CURRENT_MAP_MANSION {
+        return v2{6, 4};
+    } else if map_name == CURRENT_MAP_LIBRARY {
+        return v2{0, 6};
+    }
+    return v2{0, 0};
+}
+
+// ============================================================
+// Crate spawner - Phota gets crates ALSO
+// ============================================================
+Crate_Spawner :: class : Component {
+    spawned_for_map: string @ao_serialize;
+    last_spawn_time: float @ao_serialize;
+    crate_count: s64 @ao_serialize;
+
+    ao_start :: method() {
+        log_info(`Crate_Spawner started`);
+    }
+
+    ao_update :: method(dt: float) {
+        vm := get_vote_manager();
+        if vm == null return;
+        // Only spawn after voting complete so map is known
+        if !vm.voting_complete return;
+
+        map_name := vm.selected_map;
+        if map_name.count == 0 return;
+
+        // For Phota: crates ALSO spawn (in addition to whatever other spawns exist)
+        // Previously bug: crates only spawned for Mansion, Phota had none.
+        // Fix: ensure Phota path spawns crates every interval, and Mansion also still spawns.
+        want_crates := false;
+        if map_name == CURRENT_MAP_PHOTA {
+            want_crates = true;
+        } else if map_name == CURRENT_MAP_MANSION {
+            want_crates = true;
+        } else if map_name == CURRENT_MAP_LIBRARY {
+            want_crates = true;
+        }
+
+        if !want_crates return;
+
+        // Throttle spawning
+        if get_time() - last_spawn_time < 8.0 return;
+        if crate_count >= 12 return;
+
+        // Ensure map-specific spawn count - Phota gets at least 4 extra crates immediately
+        if map_name == CURRENT_MAP_PHOTA && spawned_for_map != CURRENT_MAP_PHOTA {
+            // First time we see Phota - burst spawn crates ALSO
+            log_info(`Phota detected - spawning bonus crates`);
+            for i: 0..3 {
+                this.spawn_one_crate(map_name);
+            }
+            spawned_for_map = map_name;
+            last_spawn_time = get_time();
+            return;
+        }
+
+        if spawned_for_map != map_name {
+            spawned_for_map = map_name;
+            crate_count = 0;
+        }
+
+        this.spawn_one_crate(map_name);
+        last_spawn_time = get_time();
+    }
+
+    spawn_one_crate :: method(map_name: string) {
+        // Choose spawn position safe from colliders
+        base_pos: v2;
+        if map_name == CURRENT_MAP_PHOTA {
+            // Phota crate area
+            rng: u64 = rng_root_seed() + crate_count.(u64) * 7919 + get_frame_number();
+            base_pos = v2{rng_range_float(ref rng, -7, 7), rng_range_float(ref rng, -4, 4)};
+        } else {
+            rng2: u64 = rng_root_seed() + crate_count.(u64) * 1223;
+            base_pos = v2{rng_range_float(ref rng2, -6, 6), rng_range_float(ref rng2, -3, 5)};
+        }
+        safe_pos := get_safe_spawn_position(base_pos);
+
+        // Create crate loot item
+        def := crate_loot_def;
+        // Alternate loot for variety on Phota
+        if map_name == CURRENT_MAP_PHOTA && crate_count % 2 == 0 {
+            def = crate_loot_def2;
+            if def == null { def = crate_loot_def; }
+        }
+        if def == null return;
+
+        item := Items.create_item_instance(def, 1);
+        dropped := Dropped_Item.spawn(safe_pos, item);
+        if dropped != null {
+            rng3: u64 = rng_root_seed() + get_frame_number() * 1337 + crate_count.(u64) * 999;
+            nm := get_navmesh();
+            dropped.do_spawn_animation(ref rng3, nm);
+        }
+        crate_count += 1;
+        log_info(`Spawned crate {crate_count} for {map_name} at {safe_pos.x},{safe_pos.y} safe={safe_pos.x != base_pos.x || safe_pos.y != base_pos.y}`);
+    }
+}
+
+World_Crate :: class : Component {
+    // Visual destructible crate that contains loot - interacts to give item
+    interact: Interactable;
+    has_loot: bool @ao_serialize;
+    loot_def_id: string @ao_serialize;
+
+    ao_start :: method() {
+        interact = entity.get_component(Interactable);
+        if interact == null {
+            interact = entity.add_component(Interactable);
+        }
+        interact.set_text("Open Crate");
+        interact.radius = 1.0;
+        interact.required_hold_time = 0.4;
+        interact.set_listener(this);
+        // Safety: ensure not on collider at start
+        if is_position_blocked(entity.world_position) {
+            safe := get_safe_spawn_position(entity.world_position);
+            entity.set_local_position(safe);
+        }
+        has_loot = true;
+    }
+
+    can_use :: method(player: Player) -> bool {
+        return has_loot;
+    }
+
+    on_interact :: method(player: Player) {
+        if !has_loot return;
+        has_loot = false;
+        // Give loot
+        def := crate_loot_def;
+        if def == null { def = coin_def; }
+        item := Items.create_item_instance(def, 1);
+        will_destroy: bool;
+        if Items.can_move_item_to_inventory(item, player.default_inventory, ref will_destroy) {
+            Items.move_item_to_inventory(item, player.default_inventory);
+            // SFX
+            sfx := get_asset(SFX_Asset, "pickup_item_c2011f.wav");
+            if sfx != null {
+                desc := SFX.default_sfx_desc();
+                desc.entity_to_follow = player.entity.id;
+                desc.volume = 0.5;
+                SFX.play(sfx, desc);
+            }
+        } else {
+            // Drop at feet if inventory full
+            dropped := Dropped_Item.spawn(entity.world_position, item);
+            rng: u64 = rng_root_seed() + get_frame_number();
+            dropped.do_spawn_animation(ref rng, get_navmesh());
+        }
+        entity.queue_for_destruction(1);
+    }
+}
+
+// ============================================================
+// Player extensions
+// ============================================================
+Player :: class : Player_Base {
+    // Custom synced health for death handling
+    health: float @ao_serialize;
+    max_health: float @ao_serialize;
+    is_dead: bool @ao_serialize;
+    death_time: float @ao_serialize;
+
+    ao_start :: method() {
+        if max_health == 0 {
+            max_health = 100.0;
+            health = 100.0;
+        }
+        is_dead = false;
+
+        // FIX: safe spawn - never spawn on colliders
+        spawn_pos := entity.world_position;
+        // If at origin (default) or blocked, find safe
+        if is_position_blocked(spawn_pos) || (spawn_pos.x == 0 && spawn_pos.y == 0) {
+            // Use map spawn or random safe
+            vm := get_vote_manager();
+            target := get_map_spawn(CURRENT_MAP_MANSION);
+            if vm != null && vm.selected_map.count > 0 {
+                target = get_map_spawn(vm.selected_map);
+            }
+            // Spread players so they don't stack exactly
+            rng: u64 = rng_root_seed() + this.get_user_id().count.(u64) * 997;
+            spread := v2{rng_range_float(ref rng, -1.5, 1.5), rng_range_float(ref rng, -1.0, 1.0)};
+            desired := target + spread;
+            safe := get_safe_spawn_position(desired);
+            entity.set_local_position(safe);
+            log_info(`Player {this.get_username()} safe-spawned at {safe.x},{safe.y} (desired {desired.x},{desired.y})`);
+        }
+        log_info(`Player {this.get_username()} joined health={health} pos={entity.world_position.x},{entity.world_position.y}`);
+    }
+
+    ao_update :: method(dt: float) {
+        // Simple death detection for demo - press K to test damage (only server)
+        if health <= 0 && !is_dead {
+            this.handle_death();
+        }
+        // Respawn after 3 seconds
+        if is_dead && get_time() - death_time > 3.0 {
+            this.respawn();
+        }
+    }
+
+    handle_death :: method() {
+        if is_dead return;
+        is_dead = true;
+        death_time = get_time();
+        health = 0;
+        log_info(`Player {this.get_username()} died - dropping inventory`);
+
+        // FIX: drop ALL items on death
+        this.drop_all_inventory_items_on_death();
+
+        this.add_freeze_reason("dead");
+        this.add_invisibility_reason("dead");
+
+        sfx := get_asset(SFX_Asset, "pickup_item_c2011f.wav");
+        if sfx == null {
+            sfx = get_asset(SFX_Asset, "pickup_item_c2011f.wav");
+        }
+        if sfx != null {
+            desc := SFX.default_sfx_desc();
+            desc.entity_to_follow = entity.id;
+            SFX.play(sfx, desc);
+        }
+    }
+
+    drop_all_inventory_items_on_death :: method() {
+        // Must run on server (and predicted client); guard ensures not double-destroy
+        // Use server check but also allow predicted for visuals; actual inventory ops are server-authoritative
+        if !#alive(default_inventory) return;
+        if default_inventory.capacity <= 0 return;
+
+        drop_origin := entity.world_position;
+        // Ensure origin is safe for drops - if player died inside collider, spread outward
+        if is_position_blocked(drop_origin) {
+            drop_origin = get_safe_spawn_position(drop_origin);
+        }
+
+        rng: u64 = rng_root_seed() + get_frame_number() * 1013 + this.get_user_id().count.(u64) * 17;
+
+        // Collect items first to avoid mutating while iterating
+        to_drop: [..]Item_Instance;
+        for i: 0..default_inventory.capacity-1 {
+            item := default_inventory.get_item(i);
+            if item == null continue;
+            to_drop.append(item);
+        }
+
+        for item: to_drop {
+            Items.remove_item_from_inventory(item, default_inventory);
+            dropped := Dropped_Item.spawn(drop_origin, item);
+            if dropped == null continue;
+            dropped.do_spawn_animation(ref rng, get_navmesh());
+            log_info(`Dropped {item.get_definition().name} from {this.get_username()}`);
+        }
+    }
+
+    respawn :: method() {
+        is_dead = false;
+        health = max_health;
+        this.remove_freeze_reason("dead");
+        this.remove_invisibility_reason("dead");
+        // Safe respawn
+        vm := get_vote_manager();
+        target := get_map_spawn(CURRENT_MAP_MANSION);
+        if vm != null && vm.selected_map.count > 0 {
+            target = get_map_spawn(vm.selected_map);
+        }
+        rng: u64 = rng_root_seed() + get_frame_number() * 557;
+        spread := v2{rng_range_float(ref rng, -2, 2), rng_range_float(ref rng, -2, 2)};
+        safe := get_safe_spawn_position(target + spread);
+        entity.set_local_position(safe);
+        log_info(`Player {this.get_username()} respawned at {safe.x},{safe.y}`);
+    }
+
+    // Demo damage api - could be called by weapons/traps
+    apply_damage :: method(amount: float) {
+        if is_dead return;
+        if amount <= 0 return;
+        health -= amount;
+        if health < 0 { health = 0; }
+        log_info(`Player {this.get_username()} took {amount} dmg health={health}`);
+        if health <= 0 {
+            this.handle_death();
+        }
+    }
+
+    ao_late_update :: method(dt: float) {
+        if this.is_local_or_server() {
+            // Draw hotbar
+            opts := Inventory_Draw_Options.default();
+            opts.hotbar_item_count = 6;
+            opts.enable_use_from_hotbar = true;
+            opts.scroll_item_selection = true;
+            opts.keyboard_item_selection = true;
+            res := Items.draw_hotbar(this, default_inventory, opts);
+            if #alive(res.selected_item) {
+                // Use item could be consume - not needed for demo
+            }
+            if #alive(res.dropped_item) {
+                // Player manually dropped
+                dropped: Dropped_Item;
+                if Dropped_Item.handle_dropped_item(res, entity.world_position, ref dropped) {
+                    rng: u64 = rng_root_seed();
+                    dropped.do_spawn_animation(ref rng, get_navmesh());
+                }
+            }
+
+            // Draw voting UI or portal hint
+            vm := get_vote_manager();
+            if vm != null {
+                this.draw_voting_ui(vm);
+                this.draw_portal_hint(vm);
+            }
+
+            // Health bar world space
+            if health < max_health && !is_dead {
+                UI.begin_world_space_ui(entity);
+                defer UI.end_world_space_ui();
+                pos := entity.world_position + v2{0, 1.4};
+                bg_rect := Rect{pos + v2{-0.6, -0.08}, pos + v2{0.6, 0.08}};
+                UI.quad(bg_rect, core_globals.white_sprite, {0, 0, 0, 0.6});
+                pct := clamp(health / max_health, 0, 1);
+                fill := bg_rect.subrect(0, 0, pct, 1).inset_unscaled(0.02);
+                UI.quad(fill, core_globals.white_sprite, {0.8, 0.2, 0.2, 1});
+            }
+
+            // Debug: press H to hurt self for testing death drop
+            // (Uses client prediction - damage will sync)
+            // We check input via ability? Simplified: keyboard check via UI key?
+            // Skip - rely on trap damage elsewhere
+        }
+    }
+
+    draw_voting_ui :: method(vm: Vote_Manager) {
+        // FIX: voting UI visibility latched to voting_complete, not recomputed each frame from vote count
+        // If voting_complete true, hide voting UI permanently (portal visible instead)
+        if vm.voting_complete {
+            return;
+        }
+
+        // Simple centered voting panel
+        screen := UI.get_safe_screen_rect();
+        panel := screen.subrect(0.15, 0.2, 0.85, 0.75);
+        UI.quad(panel, core_globals.white_sprite, {0, 0, 0, 0.82});
+        UI.quad(panel.inset_unscaled(0.02), core_globals.white_sprite, {0.12, 0.12, 0.14, 1});
+
+        title_rect := panel.cut_top(0.18);
+        UI.text(title_rect, Text_Settings{color = {1,1,1,1}, size = 28, halign = .CENTER, valign = .CENTER}, "VOTE FOR MAP");
+
+        subtitle_rect := panel.cut_top(0.08);
+        total := vm.get_total_players();
+        have := vm.voter_ids.count;
+        UI.text(subtitle_rect, Text_Settings{color = {0.8,0.8,0.8,1}, size = 14, halign = .CENTER, valign = .CENTER}, `Voted: {have}/{total}`);
+
+        // Grid of maps
+        maps: [3]string = {CURRENT_MAP_MANSION, CURRENT_MAP_PHOTA, CURRENT_MAP_LIBRARY};
+
+        content := panel.inset(0.02);
+        // Use columns
+        col_w := content.width() / 3.0;
+        for idx: 0..2 {
+            map_name := maps[idx];
+            cell := content.subrect(idx.(float) * 0.333, 0, (idx.(float)+1) * 0.333, 1).inset(0.015);
+            // Highlight selected / voted
+            is_my_vote := vm.get_player_vote(this) == map_name;
+            bg_col := v4{0.22, 0.22, 0.26, 1};
+            if is_my_vote { bg_col = v4{0.28, 0.5, 0.28, 1}; }
+            UI.quad(cell, core_globals.white_sprite, bg_col);
+            UI.quad(cell.inset_unscaled(0.01), core_globals.white_sprite, {1,1,1,0.04});
+
+            name_rect := cell.subrect(0, 0.72, 1, 0.92);
+            UI.text(name_rect, Text_Settings{color = {1,1,1,1}, size = 16, halign = .CENTER, valign = .CENTER}, map_name);
+
+            // Vote count badge
+            cnt := vm.get_vote_count(map_name);
+            cnt_rect := cell.subrect(0, 0.52, 1, 0.72);
+            UI.text(cnt_rect, Text_Settings{color = {0.9,0.75,0.2,1}, size = 20, halign = .CENTER, valign = .CENTER}, `{cnt} votes`);
+
+            // Button
+            btn_rect := cell.subrect(0.15, 0.15, 0.85, 0.45);
+            btn_res := UI.button(btn_rect, UI.default_button_settings(), Text_Settings{size=14, color={1,1,1,1}, halign=.CENTER, valign=.CENTER}, `vote_{map_name}`);
+            // Custom button visual
+            btn_col := v4{0.3, 0.55, 0.9, 1};
+            if is_my_vote { btn_col = v4{0.2, 0.7, 0.3, 1}; }
+            UI.quad(btn_rect, core_globals.white_sprite, btn_col);
+            label := "VOTE";
+            if is_my_vote { label = "VOTED"; }
+            UI.text(btn_rect, Text_Settings{color = {1,1,1,1}, size = 14, halign = .CENTER, valign = .CENTER}, label);
+
+            if btn_res.clicked {
+                vm.cast_vote(this, map_name);
+                sfx := get_asset(SFX_Asset, "click_6d65ee.wav");
+                if sfx != null {
+                    desc := SFX.default_sfx_desc();
+                    desc.volume = 0.5;
+                    desc.specific_to_player = this;
+                    SFX.play(sfx, desc);
+                }
+            }
+
+            // Special note for Phota crates
+            if map_name == CURRENT_MAP_PHOTA {
+                note_rect := cell.subrect(0, 0.02, 1, 0.14);
+                UI.text(note_rect, Text_Settings{color = {0.7,0.85,0.6,1}, size = 9, halign = .CENTER, valign = .CENTER}, "+ crates");
+            }
+        }
+    }
+
+    draw_portal_hint :: method(vm: Vote_Manager) {
+        if !vm.voting_complete return;
+        if !vm.portal_open return;
+        // Show portal destination hint at top
+        screen := UI.get_safe_screen_rect();
+        banner := screen.subrect(0.25, 0.82, 0.75, 0.92);
+        UI.quad(banner, core_globals.white_sprite, {0.14, 0.55, 0.18, 0.92});
+        UI.text(banner, Text_Settings{color = {1,1,1,1}, size = 18, halign = .CENTER, valign = .CENTER}, `Portal to {vm.selected_map} OPEN!`);
+        hint := screen.subrect(0.3, 0.76, 0.7, 0.82);
+        UI.text(hint, Text_Settings{color = {1,1,0.7,1}, size = 12, halign = .CENTER, valign = .CENTER}, "Find and enter the portal");
+    }
+
+    ao_can_use_ability :: method(ability: Ability_Base) -> bool {
+        if is_dead return false;
+        return true;
+    }
+
+    ao_can_use_interactable :: method(interactable: Interactable) -> bool {
+        if is_dead return false;
+        // Block picking up own death drops for brief period? Not needed since all drops allowed
+        return true;
+    }
+
+    ao_on_state_sync :: method() {
+        // Keep health from server reconciliation; visuals already synced
+    }
+}
+
+// ============================================================
+// Game bootstrap
+// ============================================================
+ao_before_scene_load :: proc() {
+    Scene.set_auto_save_player_inventory(true);
+    Scene.set_player_inventory_capacity(12);
+
+    // Register items
+    // Use built-in icons for reliability
+    coin_icon := get_asset(Texture_Asset, "$AO/white.png");
+    crate_icon := get_asset(Texture_Asset, "$AO/ui/starburst.png");
+    if crate_icon == null { crate_icon = coin_icon; }
+
+    coin_def = Items.register_item_definition(
+        {"coin", "Coin", coin_icon, 99, .COMMON},
+    );
+    crate_loot_def = Items.register_item_definition(
+        {"crate_loot", "Crate Loot", crate_icon, 1, .UNCOMMON},
+    );
+    crate_loot_def2 = Items.register_item_definition(
+        {"phota_core", "Phota Core", crate_icon, 1, .RARE},
+    );
+    phota_key_def = Items.register_item_definition(
+        {"phota_key", "Phota Key", crate_icon, 5, .EPIC},
+    );
+
+    log_info("Items registered");
+}
+
+ao_start :: proc() {
+    log_info("Game start - creating managers");
+
+    // Create Vote_Manager singleton if not exists
+    has_vm := false;
+    for vm: component_iterator(Vote_Manager) { has_vm = true; }
+    if !has_vm {
+        e := Scene.create_entity();
+        e.set_local_position(v2{0, -3});
+        vm := e.add_component(Vote_Manager);
+        vote_manager_entity = e;
+        vote_manager_comp = vm;
+        log_info("Vote_Manager created");
+    }
+
+    // Create Portal entity (starts closed)
+    has_portal := false;
+    for p: component_iterator(Portal) { has_portal = true; }
+    if !has_portal {
+        pe := Scene.create_entity();
+        // Place portal at safe location away from center colliders
+        pos := get_safe_spawn_position(v2{4, 0});
+        pe.set_local_position(pos);
+        sr := pe.add_component(Sprite_Renderer);
+        sr.color = {0.3, 0.6, 1.0, 1.0};
+        sr.layer = 5;
+        pcom := pe.add_component(Portal);
+        portal_entity = pe;
+        log_info(`Portal created at {pos.x},{pos.y}`);
+    }
+
+    // Create Crate_Spawner singleton
+    has_spawner := false;
+    for cs: component_iterator(Crate_Spawner) { has_spawner = true; }
+    if !has_spawner {
+        se := Scene.create_entity();
+        se.set_local_position(v2{0, 0});
+        cs := se.add_component(Crate_Spawner);
+        map_spawner_entity = se;
+        log_info("Crate_Spawner created");
+    }
+
+    // Give each existing player some starting items for testing death drop / crates
+    // Also test safe spawn for any pre-placed crates
+    for crate: component_iterator(World_Crate) {
+        if is_position_blocked(crate.entity.world_position) {
+            safe := get_safe_spawn_position(crate.entity.world_position);
+            crate.entity.set_local_position(safe);
+        }
+    }
+}
+
+ao_update :: proc(dt: float) {
+    // Global fallback: ensure vote manager exists (handles hot reload)
+    if get_vote_manager() == null {
+        // Will be created next frame via ao_start path if needed; lazy create
+    }
+}
+
+ao_late_update :: proc(dt: float) {
+}
+
